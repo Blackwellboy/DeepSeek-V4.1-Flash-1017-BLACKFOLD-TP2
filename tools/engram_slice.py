@@ -7,26 +7,33 @@ of each layer's weight and scale tables into a new safetensors file whose __meta
 (engram_first_row). A node then keeps only its own rank's slice: about half of the ~189 GiB on a TP2 pair. The bytes
 are the original ones, so the model's outputs cannot change.
 
-  copy mode:     engram_slice.py --config MODEL/config.json --src ENGRAM_DIR --rank R --world W --out OUT_DIR
+  copy mode:     engram_slice.py --config MODEL/config.json --src ENGRAM_DIR --rank R --world W --out OUT_DIR \
+                   --engine-reads-slices
   in-place mode: engram_slice.py --config MODEL/config.json --src ENGRAM_DIR --rank R --world W --punch-in-place --yes-punch
   check mode:    engram_slice.py --config MODEL/config.json --src ENGRAM_DIR --rank R --world W --check
 
 Copy mode writes the rank's rows to new files in OUT_DIR (point TF_DS_ENGRAM there); it needs room for them.
+Only an engine that reads engram_first_row can serve from such slices (BLACKFOLD's Engram-slice engine change, not in
+this recipe's pinned TensorFold 6366d2c + patches/0001-0003): an older engine would read rank 1's rows at the wrong
+offsets. So copy mode refuses without --engine-reads-slices. In-place mode keeps every offset and works on any engine.
 In-place mode punches out (fallocate PUNCH_HOLE) the rows the rank never reads from the original files: no copy and no
 free space needed, every offset unchanged, about half of the tables' disk back. It cannot be undone except by
 downloading the shards again, and the shards' published SHA-256 no longer match afterwards. Only the embed weight and
 scale rows are touched; the header and the projection weights in the same files are not.
 Check mode reads nothing but file headers and hole maps: it exits 0 when this node's tables hold every row rank R
 uses (whole tables, this rank's slices, or tables punched for this rank), and 1 otherwise. The deploy script runs it on
-both nodes before it starts the serve, so it protects engines without their own check too.
-Either way the engine checks at start that its table holds every row its columns can hash to (no slice gap, no hole),
-and refuses to start otherwise (EngramRowsMissing): a node prepared for the other rank cannot serve wrong rows.
+both nodes before it starts the serve, so it protects engines without their own check too. With --no-slices it also
+fails on slice files (for an engine that cannot read them; the deploy script passes it unless ENGRAM_SLICES=1).
+An engine with the Engram-slice change also checks at start that its table holds every row its columns can hash to
+(no slice gap, no hole) and refuses to start otherwise (EngramRowsMissing). The pinned 6366d2c engine has no such
+check: there, this tool's --check is the only guard.
 Standard library only.
 """
 
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import random
@@ -195,11 +202,16 @@ def _fallocate():
 
 
 def has_hole(fd: int, lo: int, hi: int) -> bool:
-    """Whether bytes [lo, hi) of fd contain a hole (SEEK_HOLE finds the first at or after lo; the file end is one)."""
+    """Whether bytes [lo, hi) of fd contain a hole (SEEK_HOLE finds the first at or after lo; the file end is one).
+    A file that ends before hi (truncated, e.g. an interrupted download) counts as a hole: those rows are missing."""
+    if os.fstat(fd).st_size < hi:
+        return True
     try:
         return os.lseek(fd, lo, os.SEEK_HOLE) < hi
-    except OSError:
-        return False
+    except OSError as e:
+        if e.errno == errno.ENXIO:  # lo at or past the end of the file
+            return True
+        raise
 
 
 def punch_layer(layer: int, tabs: dict, r0: int, r1: int, samples: int, chunk: int = 1 << 30) -> int:
@@ -241,8 +253,9 @@ def punch_layer(layer: int, tabs: dict, r0: int, r1: int, samples: int, chunk: i
     return released
 
 
-def check(cfg: dict, src: str, rank: int, world: int) -> list[str]:
-    """Problems that would make rank `rank` read rows this node does not hold; empty when the node is ready."""
+def check(cfg: dict, src: str, rank: int, world: int, no_slices: bool = False) -> list[str]:
+    """Problems that would make rank `rank` read rows this node does not hold; empty when the node is ready.
+    no_slices: also a problem when a table is a copied slice (an engine that does not read engram_first_row)."""
     problems = []
     ranges = rank_rows(cfg, rank, world)
     found: dict[int, dict[str, tuple[str, int, dict, int]]] = {}
@@ -251,7 +264,11 @@ def check(cfg: dict, src: str, rank: int, world: int) -> list[str]:
             continue
         path = os.path.join(src, name)
         start, h = header(path)
-        first = int((h.get("__metadata__") or {}).get("engram_first_row", "0"))
+        meta = h.get("__metadata__") or {}
+        first = int(meta.get("engram_first_row", "0"))
+        if no_slices and "engram_first_row" in meta:
+            problems.append(f"{name}: a copied slice (engram_first_row {first}); this engine reads whole tables only "
+                            "(set ENGRAM_SLICES=1 only for an engine with the Engram-slice change)")
         for key, e in h.items():
             m = KEY.search(key)
             if m:
@@ -290,6 +307,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--verify-rows", type=int, default=256, help="random rows per tensor compared with the source")
     ap.add_argument("--dry-run", action="store_true", help="print the row ranges and sizes, write nothing")
     ap.add_argument("--check", action="store_true", help="exit 1 unless this node holds every row --rank uses")
+    ap.add_argument("--no-slices", action="store_true",
+                    help="check mode: also exit 1 on copied slice files (the engine cannot read engram_first_row)")
+    ap.add_argument("--engine-reads-slices", action="store_true",
+                    help="copy mode: confirm the engine reads engram_first_row (not the pinned 6366d2c)")
     ap.add_argument("--layer", type=int, default=None,
                     help="slice only this Engram layer id (one at a time when the disk cannot hold both copies)")
     a = ap.parse_args(argv)
@@ -302,7 +323,7 @@ def main(argv: list[str] | None = None) -> int:
         if "engram_layer_ids" not in cfg:
             print("engram check: this config has no Engram tables; nothing to check")
             return 0
-        problems = check(cfg, a.src, a.rank, a.world)
+        problems = check(cfg, a.src, a.rank, a.world, a.no_slices)
         for pr in problems:
             print(f"ENGRAM CHECK FAILED (rank {a.rank}): {pr}", file=sys.stderr)
         if not problems:
@@ -336,6 +357,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if not a.out:
         raise SystemExit("copy mode needs --out (or use --punch-in-place)")
+    if not a.engine_reads_slices:
+        raise SystemExit("refusing: copy-mode slices need an engine that reads engram_first_row (not this recipe's "
+                         "pinned 6366d2c, which would read rank 1's rows at the wrong offsets). Use --punch-in-place, "
+                         "or add --engine-reads-slices for an engine with the Engram-slice change")
     os.makedirs(a.out, exist_ok=True)
     for layer in ranges:
         if os.path.exists(os.path.join(a.out, f"engram-layer{layer}-rank{a.rank}of{a.world}.safetensors")):

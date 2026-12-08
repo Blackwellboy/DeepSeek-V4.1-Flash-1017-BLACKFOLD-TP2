@@ -52,5 +52,8 @@ skips it, but don't do that after punching.
 
 - **This is permanent.** Undoing it means downloading shards 47 and 48 again (~95 GB each, per node).
 - **`setup.sh`'s shard check will fail.** The shards no longer match their published SHA-256s.
-- **Copy mode needs room.** If you have ~95 GB free and would rather keep the originals, `--out DIR` writes the
-  rank's rows to new files instead (point `ENGRAM_DIR` at them).
+- **Copy mode is not for this recipe's engine.** `--out DIR` writes the rank's rows to new, smaller files that say
+  their first row (`engram_first_row`). The pinned TensorFold (`6366d2c` + `patches/0001-0003`) does not read that
+  field: rank 1 would read its rows at the wrong offsets, and this engine has no start-up row check of its own. So the
+  tool refuses copy mode without `--engine-reads-slices`, and `deploy/blackfold-native` refuses slice files unless
+  `ENGRAM_SLICES=1`. Use copy mode only with an engine that has the Engram-slice change; it also needs ~95 GB free.
