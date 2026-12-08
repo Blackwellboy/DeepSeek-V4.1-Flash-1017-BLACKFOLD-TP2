@@ -22,21 +22,31 @@ v4idx() {  # index of the IPv4-mapped RoCE v2 GID on device $1, or -1
 want=$(v4idx $P)
 [ "$want" -ge 0 ] || { echo "blackfold-rail-align: primary $P has no IPv4 RoCE v2 GID" >&2; exit 3; }
 [ "$(cat /sys/class/net/$TDEV/mtu)" = 9000 ] || sudo -n ip link set dev $TDEV mtu 9000
-ip -4 -o addr show dev $TDEV | grep -q " $TWIN_ADDR " || sudo -n ip addr add $TWIN_ADDR dev $TDEV
+ip -4 -o addr show dev $TDEV | grep -qF " $TWIN_ADDR " || sudo -n ip addr add $TWIN_ADDR dev $TDEV
 sleep 1
 
 for attempt in 1 2 3 4; do
   got=$(v4idx $T)
   if [ "$got" = "$want" ]; then echo "$want"; exit 0; fi
+  if [ "$got" -lt 0 ]; then
+    # no IPv4 GID on the twin yet (address still settling, or it was never added): no filler, just wait and re-check
+    ip -4 -o addr show dev $TDEV | grep -qF " $TWIN_ADDR " || sudo -n ip addr add $TWIN_ADDR dev $TDEV
+    sleep 2; continue
+  fi
   sudo -n ip addr del $TWIN_ADDR dev $TDEV
   if [ "$got" -lt "$want" ]; then
     sudo -n ip -6 addr add fe80::bf:$attempt/64 dev $TDEV nodad
   else
-    for a in $(ip -6 -o addr show dev $TDEV | awk '$4 ~ /^fe80::bf:/ {print $4}'); do sudo -n ip -6 addr del "$a" dev $TDEV; done
+    # one filler at a time: removing them all at once can overshoot below the primary's index
+    a=$(ip -6 -o addr show dev $TDEV | awk '$4 ~ /^fe80::bf:/ {print $4}' | tail -1)
+    [ -n "$a" ] && sudo -n ip -6 addr del "$a" dev $TDEV
   fi
   sleep 1
   sudo -n ip addr add $TWIN_ADDR dev $TDEV
   sleep 1
 done
+# Fillers move the IPv4 GID by whole v1+v2 pairs. If the twin's index differs from the primary's by an odd amount
+# (seen after a carrier blip: 3 -> 4), fillers alone cannot close the gap (only the address re-add can repack the
+# slots); after 4 attempts this exits 4 and the deploy script starts on one rail.
 echo "blackfold-rail-align: twin GID $(v4idx $T) != primary $want after 4 attempts" >&2
 exit 4

@@ -5,6 +5,7 @@
 # Configure with deploy/blackfold.env (see blackfold.env.example).
 set -euo pipefail
 . "$(dirname "$0")/blackfold.env"
+set -f  # no globbing: env values (EXTRA_ENV, paths) are split on spaces below, never expanded as patterns
 NAME=ds41-native
 W="ssh -n -o BatchMode=yes $WORKER_SSH"
 
@@ -18,27 +19,41 @@ status() {
   docker logs $NAME 2>&1 | grep -E "RDMA rank .* rail" || true
 }
 
-primary_gid() {  # IPv4 RoCE v2 GID index on the primary device, run locally or via $W
-  echo 'for i in $(seq 0 15); do g=$(cat /sys/class/infiniband/'"$PRIMARY_HCA"'/ports/1/gids/$i 2>/dev/null); t=$(cat /sys/class/infiniband/'"$PRIMARY_HCA"'/ports/1/gid_attrs/types/$i 2>/dev/null); [[ $g == 0000:0000:0000:0000:0000:ffff:* && $t == "RoCE v2" ]] && echo $i && break; done'
+primary_gid() {  # IPv4 RoCE v2 GID index on the primary device (empty if none), run locally or via $W
+  echo 'for i in $(seq 0 15); do g=$(cat /sys/class/infiniband/'"$PRIMARY_HCA"'/ports/1/gids/$i 2>/dev/null); t=$(cat /sys/class/infiniband/'"$PRIMARY_HCA"'/ports/1/gid_attrs/types/$i 2>/dev/null); [[ $g == 0000:0000:0000:0000:0000:ffff:* && $t == "RoCE v2" ]] && echo $i && break; done; true'
+}
+
+state() {  # container $NAME's state on this node ("local") or on the worker ("worker"): running, exited, ... or empty
+  local q="docker inspect -f '{{.State.Status}}' $NAME 2>/dev/null || true"
+  if [ "$1" = local ]; then bash -c "$q"; else $W "$q" || true; fi
 }
 
 start() {
-  if docker ps -q --filter name=^/$NAME$ | grep -q . || $W "docker ps -q --filter name=^/$NAME\$" | grep -q .; then
+  if [ "$(state local)" = running ] || [ "$(state worker)" = running ]; then
     echo "refusing: $NAME is running; stop it first" >&2; exit 1; fi
+  # a container left behind by a crash (exit 75, OOM) still holds the name: remove it, or docker run fails on it
+  docker rm $NAME >/dev/null 2>&1 || true
+  $W "docker rm $NAME >/dev/null 2>&1 || true"
+  if [ -n "${API_KEY_FILE:-}" ] && [ ! -f "$API_KEY_FILE" ]; then
+    # docker -v would silently create a root-owned directory there and the serve would start without a key
+    echo "refusing: API_KEY_FILE=$API_KEY_FILE is not a file" >&2; exit 1
+  fi
   # Engram rows: each node must hold every row its rank reads (tools/engram_slice.py --check; ENGRAM_CHECK=0 skips).
   # Matters after --punch-in-place or copied slices: a node prepared for the other rank would read zeros.
   if [ "${ENGRAM_CHECK:-1}" != 0 ]; then
     tool="${BLACKFOLD_TOOLS:-$(dirname "$0")/../tools}/engram_slice.py"
     [ -f "$tool" ] || { echo "refusing: no $tool for the Engram check (ENGRAM_CHECK=0 skips it)" >&2; exit 1; }
     chk="--config $MODEL_DIR/config.json --src $ENGRAM_DIR --world 2 --check"
+    # the pinned engine reads whole tables only: copied slices (engram_first_row) would be read at the wrong rows
+    [ "${ENGRAM_SLICES:-0}" = 1 ] || chk="$chk --no-slices"
     python3 "$tool" $chk --rank 0 || { echo "refusing: the head's Engram tables lack rank 0's rows" >&2; exit 1; }
     ssh -o BatchMode=yes "$WORKER_SSH" "python3 - $chk --rank 1" < "$tool" ||
       { echo "refusing: the worker's Engram tables lack rank 1's rows" >&2; exit 1; }
   fi
-  if [ -n "$HEAD_SHA256" ]; then
-    [ "$(sha256sum $HEAD_BUILD/engine/zig-out/native/bin/tensorfold-native | cut -d' ' -f1)" = "$HEAD_SHA256" ] || { echo "head binary changed" >&2; exit 1; }
+  if [ -n "${HEAD_SHA256:-}" ]; then
+    [ "$(sha256sum "$HEAD_BUILD/engine/zig-out/native/bin/tensorfold-native" | cut -d' ' -f1)" = "$HEAD_SHA256" ] || { echo "head binary changed" >&2; exit 1; }
   fi
-  if [ -n "$WORKER_SHA256" ]; then
+  if [ -n "${WORKER_SHA256:-}" ]; then
     [ "$($W "sha256sum $WORKER_BUILD/engine/zig-out/bin/tf-dsv41-lanes" | cut -d' ' -f1)" = "$WORKER_SHA256" ] || { echo "worker binary changed" >&2; exit 1; }
   fi
   if g0=$(sudo -n /usr/local/bin/blackfold-rail-align) && g1=$($W "sudo -n /usr/local/bin/blackfold-rail-align"); then
@@ -46,6 +61,9 @@ start() {
   else
     echo "WARNING: twin GID alignment failed; starting on ONE rail" >&2
     RDMA=$PRIMARY_HCA; g0=$(bash -c "$(primary_gid)"); g1=$($W "bash -c '$(primary_gid)'")
+    if [ -z "$g0" ] || [ -z "$g1" ]; then
+      echo "refusing: no IPv4 RoCE v2 GID on $PRIMARY_HCA (head='$g0' worker='$g1'); is the fabric address up?" >&2; exit 1
+    fi
   fi
   echo "rails=$RDMA gid: head=$g0 worker=$g1"
   drop="sync; echo 3 | sudo -n tee /proc/sys/vm/drop_caches >/dev/null"
@@ -56,12 +74,12 @@ start() {
     -e TF_DS_RANK_CACHE=/cache/tf-ds-rank -e TF_DS_KIT=/kit -e TENSORFOLD_CUDA_KERNELS=/kit/aot \
     -e TF_DS_ENGRAM=/engram -e TF_DS_TOKEN_MAP=/cache/dsv41_token_map.json"
   # EXTRA_ENV (blackfold.env): "KEY=VALUE KEY=VALUE", passed to both ranks (engine switches for an A/B arm)
-  for kv in ${EXTRA_ENV:-}; do common="$common -e $kv"; done
+  for kv in ${EXTRA_ENV:-}; do common="$common -e $kv"; done  # split on spaces; no globbing (set -f)
   base="docker run -d --name $NAME --restart no --gpus all --network host --ipc host --ulimit memlock=-1 \
     --ulimit stack=67108864 --cap-add IPC_LOCK --device /dev/infiniband"
   mounts() { echo "-v $1/engine/zig-out:/native:ro -v $2:/kit:ro -v $MODEL_DIR:/model:ro \
     -v $ENGRAM_DIR:/engram:ro -v $CACHE_DIR:/cache:ro -v $3:/model/chat_template.jinja:ro"; }
-  $W "$base $(mounts $WORKER_BUILD $WORKER_KIT $WORKER_TEMPLATE) $common \
+  $W "set -f; $base $(mounts $WORKER_BUILD $WORKER_KIT $WORKER_TEMPLATE) $common \
     -e NCCL_IB_GID_INDEX=$g1 -e TF_RDMA_GID_INDEX=$g1 $IMAGE \
     /native/bin/tf-dsv41-lanes /model /cache/tf-ds-rank 1 2 $HEAD_ADDR 29620 /kit --engram /engram \
     --token-map /cache/dsv41_token_map.json --pool 1048576 --rdma $RDMA --graphs 1 --side 1 --prefetch 1 \
@@ -71,17 +89,25 @@ start() {
   if [ -n "${API_KEY_FILE:-}" ]; then
     keymount="-v $API_KEY_FILE:/run/blackfold-api-key:ro" keyarg="--api-key-file /run/blackfold-api-key"
   fi
-  $base $(mounts $HEAD_BUILD $HEAD_KIT $HEAD_TEMPLATE) $keymount $common -e NCCL_IB_GID_INDEX=$g0 \
+  # shellcheck disable=SC2046  # mounts' output is meant to split into docker arguments
+  if ! $base $(mounts $HEAD_BUILD $HEAD_KIT $HEAD_TEMPLATE) $keymount $common -e NCCL_IB_GID_INDEX=$g0 \
     -e TF_RDMA_GID_INDEX=$g0 $IMAGE \
     /native/native/bin/tensorfold-native serve /model --host 0.0.0.0 --port $PORT $keyarg \
     --name $SERVED_NAME --context 1048576 --parallel 4 --thinking --max-tokens ${MAX_TOKENS:-32768} \
-    --temperature 1 --top-p 0.95 --top-k 20 --backend cuda --no-update-check >/dev/null
-  for i in $(seq 1 120); do
+    --temperature 1 --top-p 0.95 --top-k 20 --backend cuda --no-update-check >/dev/null; then
+    echo "rank 0 did not start; stopping rank 1" >&2; stop; exit 1
+  fi
+  for _ in $(seq 1 120); do
     h=$(curl -s -m 3 "http://$HEAD_ADDR:$PORT/health" || true)
-    echo "$h" | grep -q "$SERVED_NAME" && ! echo "$h" | grep -q '"warming": *true' && { status; exit 0; }
+    echo "$h" | grep -qF "$SERVED_NAME" && ! echo "$h" | grep -q '"warming": *true' && { status; exit 0; }
+    for r in local worker; do
+      case $(state $r) in exited|dead) ;; *) continue ;; esac
+      { echo "rank $([ $r = local ] && echo 0 || echo 1) exited while loading; logs: docker logs $NAME" \
+        "(on the $([ $r = local ] && echo head || echo worker)); then: $0 stop" >&2; exit 1; }
+    done
     sleep 5
   done
-  echo "native did not become ready in 10 min" >&2; exit 1
+  echo "native did not become ready in 10 min; both ranks left running for docker logs; $0 stop to clear" >&2; exit 1
 }
 
 case ${1:-} in start) start ;; stop) stop ;; status) status ;; *) echo "usage: $0 start|stop|status" >&2; exit 2 ;; esac
