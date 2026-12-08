@@ -98,8 +98,8 @@ This is one coding-agent session on our serve, observed from its logs; it is not
 | Prompt tokens served from the cache | 95% |
 
 That is what thinking text at long context looks like: closer to the prose rows above than to the coding row. Lower
-effort (section 4) and earlier summarising of long sessions (decode and every cache miss get slower as context
-grows) are the two levers a user controls.
+effort (section 4) and earlier summarising of long sessions (every cache miss gets slower as context grows; decode
+itself barely does) are the two levers a user controls.
 
 ## 6. Getting the measured speeds on your pair
 

@@ -2,7 +2,7 @@
 
 Serve: two DGX Spark (GB10) nodes, TP2, TensorFold native + `patches/0001-0003` (`629c524` for the benchmarks and A/B
 trials below; `6366d2c` since the engine refresh), two RoCE
-rails, NIGHTFALL weights (LibertAI EXL3 2.9 bpw + refusal patch), context 1,048,576, 4 parallel streams,
+rails, BLACKFOLD weights (LibertAI EXL3 2.9 bpw + refusal patch), context 1,048,576, 4 parallel streams,
 replay floor, graphs, L2 prefetch and Engram AIO on. Measured 2026-10-20 with no other traffic.
 Comparator figures are each project's own published results for its stock build, on its own hardware.
 
@@ -51,8 +51,9 @@ return. The same checks passed again on the live serve after the switch.
 ## Limits
 
 One pair of nodes. Two tasks per context size in the A/B trials. Comparators ran on their own hardware
-and network: tonyd2wild's lane also uses two rails; lucataco's uses two RoCE ports. Benchmark tools build
-prompts differently, which is why our prefill is far ahead on kit_bench and behind on v41bench_tf.
+and network: tonyd2wild's lane also uses two rails; lucataco's uses two RoCE ports. Our own prefill is about the
+same on both benchmark tools (1,690-2,016 tok/s on kit_bench, 1,766-1,981 on v41bench_tf); the comparators were each
+measured on one tool only, so the gap to a comparator is not explained by the tool.
 
 ## Engine refresh to 6366d2c and tool-call checks
 
