@@ -2,6 +2,9 @@
 
 # BLACKFOLD: DeepSeek-V4.1-Flash-1017 TP2 recipe
 
+> **Taking over this project?** See [HANDOFF.md](HANDOFF.md) ("Handoff for Aaron's agent").
+
+
 **Uncensored, fast, and checked.** DeepSeek-V4.1-Flash-1017 (763B MoE) on two DGX Sparks: JailbreakBench
 refusals cut from 94 to 6, the same answers as DeepSeek's own API, 2,008 tok/s cold prefill on a 128K prompt and
 113 tok/s single-stream code decode.
