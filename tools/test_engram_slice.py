@@ -62,7 +62,7 @@ def main():
         for rank in (0, 1):
             out = os.path.join(d, f"rank{rank}")
             assert es.main(["--config", conf, "--src", src, "--rank", str(rank), "--world", "2", "--out", out,
-                            "--verify-rows", "50"]) == 0
+                            "--verify-rows", "50", "--engine-reads-slices"]) == 0
             outs.append(out)
         for layer in cfg["engram_layer_ids"]:
             parts_w, parts_s, firsts = b"", b"", []
@@ -86,10 +86,32 @@ def main():
             assert es.main(["--config", conf, "--src", src, "--rank", str(rank), "--world", "2", "--check"]) == 0
             assert es.main(["--config", conf, "--src", outs[rank], "--rank", str(rank), "--world", "2", "--check"]) == 0
             assert es.main(["--config", conf, "--src", outs[rank], "--rank", str(1 - rank), "--world", "2", "--check"]) == 1
+            # an engine that cannot read engram_first_row: whole tables pass, slices fail
+            assert es.main(["--config", conf, "--src", src, "--rank", str(rank), "--world", "2", "--check",
+                            "--no-slices"]) == 0
+            assert es.main(["--config", conf, "--src", outs[rank], "--rank", str(rank), "--world", "2", "--check",
+                            "--no-slices"]) == 1
+        # a truncated table (interrupted copy) must fail the check, not pass it: cut inside rank 1's last scale rows,
+        # and cut exactly where they start (SEEK_HOLE at the file end raises ENXIO, which once read as "no hole")
+        start48, h48 = es.header(os.path.join(src, "model-00048.safetensors"))
+        layer = cfg["engram_layer_ids"][-1]
+        e = h48[f"layers.{layer}.engram.embed.scale"]
+        r0, _ = es.rank_rows(cfg, 1, 2)[layer]
+        for cut in (os.path.getsize(os.path.join(src, "model-00048.safetensors")) - 1, start48 + e["data_offsets"][0] + r0):
+            trunc = os.path.join(d, f"trunc{cut}")
+            os.makedirs(trunc)
+            for n in os.listdir(src):
+                with open(os.path.join(src, n), "rb") as f:
+                    data = f.read()
+                with open(os.path.join(trunc, n), "wb") as f:
+                    f.write(data[:cut] if n == "model-00048.safetensors" else data)
+            assert es.main(["--config", conf, "--src", trunc, "--rank", "1", "--world", "2", "--check"]) == 1, \
+                f"check passed a table truncated at {cut}"
         # one layer at a time gives the same file as both at once
         one = os.path.join(d, "one")
         for layer in cfg["engram_layer_ids"]:
-            assert es.main(["--config", conf, "--src", src, "--rank", "1", "--world", "2", "--out", one, "--layer", str(layer)]) == 0
+            assert es.main(["--config", conf, "--src", src, "--rank", "1", "--world", "2", "--out", one, "--layer", str(layer),
+                            "--engine-reads-slices"]) == 0
             name = f"engram-layer{layer}-rank1of2.safetensors"
             with open(os.path.join(one, name), "rb") as f1, open(os.path.join(outs[1], name), "rb") as f2:
                 assert f1.read() == f2.read(), f"--layer {layer} differs"
@@ -99,10 +121,16 @@ def main():
         with open(badconf, "w") as f:
             json.dump({"text_config": bad}, f)
         for argv, why in (
-            (["--config", badconf, "--src", src, "--rank", "0", "--world", "2", "--out", os.path.join(d, "x")], "config"),
-            (["--config", conf, "--src", outs[0], "--rank", "0", "--world", "2", "--out", os.path.join(d, "y")], "slice as source"),
-            (["--config", conf, "--src", src, "--rank", "0", "--world", "2", "--out", outs[0]], "slice already there"),
-            (["--config", conf, "--src", src, "--rank", "0", "--world", "2", "--out", os.path.join(d, "z"), "--layer", "5"],
+            (["--config", conf, "--src", src, "--rank", "0", "--world", "2", "--out", os.path.join(d, "w")],
+             "copy mode without --engine-reads-slices"),
+            (["--config", badconf, "--src", src, "--rank", "0", "--world", "2", "--out", os.path.join(d, "x"),
+              "--engine-reads-slices"], "config"),
+            (["--config", conf, "--src", outs[0], "--rank", "0", "--world", "2", "--out", os.path.join(d, "y"),
+              "--engine-reads-slices"], "slice as source"),
+            (["--config", conf, "--src", src, "--rank", "0", "--world", "2", "--out", outs[0], "--engine-reads-slices"],
+             "slice already there"),
+            (["--config", conf, "--src", src, "--rank", "0", "--world", "2", "--out", os.path.join(d, "z"), "--layer", "5",
+              "--engine-reads-slices"],
              "not an Engram layer"),
         ):
             try:

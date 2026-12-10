@@ -9,6 +9,7 @@
 set -u
 BIN="" ENGRAM="" BURN=0
 while [ $# -gt 0 ]; do
+  [ $# -ge 2 ] || { echo "$1 needs a value" >&2; exit 2; }
   case "$1" in
     --binary) BIN=$2; shift 2 ;;
     --engram) ENGRAM=$2; shift 2 ;;
@@ -53,13 +54,13 @@ if [ -d /sys/class/infiniband ]; then
     for p in "$d"/ports/*; do
       st=$(cut -d: -f2 "$p/state" 2>/dev/null | tr -d ' ')
       gid=""
-      for t in "$p"/gid_attrs/types/*; do
-        [ "$(cat "$t" 2>/dev/null)" = "RoCE v2" ] || continue
-        i=$(basename "$t")
+      for i in $(seq 0 15); do  # numeric order (a glob would visit 0 1 10 11 ... 2)
+        [ "$(cat "$p/gid_attrs/types/$i" 2>/dev/null)" = "RoCE v2" ] || continue
         g=$(cat "$p/gids/$i" 2>/dev/null)
         case "$g" in 0000:0000:0000:0000:0000:ffff:*) gid="$i"; break ;; esac
       done
-      kv "rail_${n}_p$(basename "$p")" "state=$st ipv4_rocev2_gid=${gid:-none}"
+      mtu=$(cat "$d"/device/net/*/mtu 2>/dev/null | head -1)
+      kv "rail_${n}_p$(basename "$p")" "state=$st mtu=${mtu:-?} ipv4_rocev2_gid=${gid:-none}"
     done
   done
 else

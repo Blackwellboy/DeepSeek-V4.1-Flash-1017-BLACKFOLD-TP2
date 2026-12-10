@@ -16,7 +16,7 @@ BLACKFOLD puts together other people's work. Our own part is listed at the end.
 
 - **p-e-w**: [Heretic](https://github.com/p-e-w/heretic) (AGPL-3.0), the method. No Heretic source is redistributed here.
 - **pqhaz**: [DeepSeek-V4.1-Flash-1017-heretic](https://huggingface.co/pqhaz/DeepSeek-V4.1-Flash-1017-heretic) (MIT), the
-  refusal directions and settings re-encoded into EXL3 for NIGHTFALL: strength 2.5, attention `wo_b` only, blocks 2 to 39.
+  refusal directions and settings re-encoded into EXL3 for BLACKFOLD: strength 2.5, attention `wo_b` only, blocks 2 to 39.
   Pinned at `12d58ad0`.
 
 ## Engine
@@ -42,11 +42,11 @@ BLACKFOLD puts together other people's work. Our own part is listed at the end.
   whose notes on using both PCIe twins of a port as rails (code by webzone) and on matched GPU clocks informed our setup.
   None of its patches are included.
 - [HarmBench](https://github.com/centerforaisafety/HarmBench), [StrongREJECT](https://github.com/dsbowen/strong_reject) and
-  JailbreakBench behaviours: the refusal evaluations reported on the NIGHTFALL card.
+  JailbreakBench behaviours: the refusal evaluations reported on the BLACKFOLD card.
 
 ## Blackwellboy
 
-- Re-encoded pqhaz's edited `wo_b` weights into EXL3 and built the NIGHTFALL patch and assembly scripts.
+- Re-encoded pqhaz's edited `wo_b` weights into EXL3 and built the BLACKFOLD patch and assembly scripts.
 - Found why native TensorFold took more verification rounds than the Python engine (copy windows plus the live overhead
   estimate) and wrote patches 0002 and 0003; wrote patch 0001 from observed streaming failures.
 - Two-rail setup with GID alignment, the controlled A/B trials, qualification and every measurement in `results/`.

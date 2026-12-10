@@ -10,7 +10,8 @@ refusals cut from 94 to 6, the same answers as DeepSeek's own API, 2,008 tok/s c
 113 tok/s single-stream code decode.
 
 Those speeds are best cases: greedy, thinking off, short prompts, one request. Prose decodes at about 57-65 tok/s,
-and a thinking agent at 150-190K context saw about 57 tok/s. **[Real-world speed](docs/REAL_WORLD_SPEED.md)** shows
+and a thinking agent at 150-190K context saw about 57 tok/s per call (wall time, which includes the uncached part
+of each prompt; decode itself barely slows with context). **[Real-world speed](docs/REAL_WORLD_SPEED.md)** shows
 what to expect for your use, and what it takes to get these numbers on your own pair.
 
 This is the TP2 recipe: how to run BLACKFOLD on two GB10 nodes with TensorFold's native engine, the three engine
@@ -110,7 +111,8 @@ node from serving the wrong rank.
 The TP2 builds I learned from pin TensorFold commits from before some upstream fixes, so I left a note on each repo.
 
 - **lucataco's pin (`8e0966e`)** predates the DSML tool-call fix (#20), so tool-call markup could end up in replies,
-  and the RDMA gather's proxy thread spins a core while idle (fixed in #27).
+  and the RDMA gather's proxy thread spins a core while idle (fixed for the Python engine in #27; the native
+  engine's ring at `6366d2c` still busy-polls).
 - **tonyd2wild's pin (`3ff3b2a`)** predates the kept-prompt fixes: coming back to a conversation after another one
   with the same system prompt reused 0 cached tokens. On `629c524` (#26) it reuses 98,304. The final save in
   `v41bench_tf.py` also fails if the `--out` folder does not exist yet.

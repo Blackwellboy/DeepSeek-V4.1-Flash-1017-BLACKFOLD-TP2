@@ -1,4 +1,4 @@
-# Patches against TensorFold `629c524`
+# Patches against TensorFold `6366d2c`
 
 Base: [bertholomus/TensorFold](https://github.com/bertholomus/TensorFold) branch `deepseek-v41-zig`,
 commit `6366d2c585b4f05fe33bfe5cbdb33ea15264841a` (the same patches also apply to `629c524`). Apply in order:
